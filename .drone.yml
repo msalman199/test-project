@@ -1,0 +1,107 @@
+kind: pipeline
+type: docker
+name: comprehensive-testing
+
+services:
+  - name: redis
+    image: redis:7-alpine
+    ports:
+      - 6379
+
+  - name: postgres
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: testuser
+      POSTGRES_PASSWORD: testpass
+      POSTGRES_DB: testdb
+    ports:
+      - 5432
+
+steps:
+  - name: wait-for-services
+    image: alpine:latest
+    commands:
+      - apk add --no-cache postgresql-client redis
+      - sleep 10
+      - until pg_isready -h postgres -p 5432 -U testuser; do sleep 1; done
+      - until redis-cli -h redis ping; do sleep 1; done
+      - echo "All services are ready"
+
+  - name: install-dependencies
+    image: node:18-alpine
+    commands:
+      - npm ci
+    volumes:
+      - name: node-modules
+        path: /drone/src/node_modules
+
+  - name: lint-code
+    image: node:18-alpine
+    commands:
+      - npm run lint
+    volumes:
+      - name: node-modules
+        path: /drone/src/node_modules
+    depends_on:
+      - install-dependencies
+
+  - name: unit-tests
+    image: node:18-alpine
+    environment:
+      NODE_ENV: test
+    commands:
+      - npm test -- --testPathPattern=tests/calculator.test.js --verbose
+    volumes:
+      - name: node-modules
+        path: /drone/src/node_modules
+    depends_on:
+      - lint-code
+
+  - name: integration-tests
+    image: node:18-alpine
+    environment:
+      NODE_ENV: test
+      REDIS_URL: redis://redis:6379
+      DATABASE_URL: postgres://testuser:testpass@postgres:5432/testdb
+    commands:
+      - npm test -- --testPathPattern=tests/api.test.js --verbose
+    volumes:
+      - name: node-modules
+        path: /drone/src/node_modules
+    depends_on:
+      - unit-tests
+      - wait-for-services
+
+  - name: coverage-report
+    image: node:18-alpine
+    commands:
+      - npm run test:coverage
+      - echo "Coverage report generated"
+    volumes:
+      - name: node-modules
+        path: /drone/src/node_modules
+    depends_on:
+      - integration-tests
+
+  - name: security-audit
+    image: node:18-alpine
+    commands:
+      - npm audit --audit-level=high
+    volumes:
+      - name: node-modules
+        path: /drone/src/node_modules
+    depends_on:
+      - install-dependencies
+    failure: ignore
+
+volumes:
+  - name: node-modules
+    temp: {}
+
+trigger:
+  branch:
+    - main
+    - develop
+  event:
+    - push
+    - pull_request
